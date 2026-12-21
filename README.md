@@ -52,5 +52,3 @@ sudo journalctl -u exitlock-proxy -n 50
 sudo wg show exlwg0
 sudo nft list table inet exitlock
 ```
-
-项目采用与 [Mintyx](https://github.com/Link2theWorld/mintyx) 类似的 SSH 引导方式，部署实现独立编写。
