@@ -72,7 +72,7 @@ def classical_rules(url):
     return matches
 
 
-def split_routes(profile):
+def split_routes():
     # The VPS sees tunnel packets, so only IP and domain rules can be matched here.
     direct = [
         "alipay.com", "alipayobjects.com", "tenpay.com", "wechatpay.cn", "mch.weixin.qq.com",
@@ -110,10 +110,7 @@ def split_routes(profile):
     providers = []
     for tag, match in sets.items():
         providers.append({"type": "inline", "tag": tag, "rules": [match]})
-    geo = ["geosite-cn", "geoip-cn", "geosite-google"]
-    if profile == "lax":
-        geo.extend(["geosite-youtube", "geoip-google"])
-    for tag in geo:
+    for tag in ("geosite-cn", "geoip-cn", "geosite-google"):
         path = tag.replace("-", "/")
         data = download_rules(f"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/{path}.srs")
         target = STATE / f"{tag}-{hashlib.sha256(data).hexdigest()[:16]}.srs"
@@ -122,13 +119,9 @@ def split_routes(profile):
 
     via_vps = {"action": "route", "outbound": "vps"}
     via_home = {"action": "route", "outbound": "exit"}
-    home_sets = ["shared-extra", "ai-global", "fixed-extra-ip"]
-    if profile == "lax":
-        home_sets.extend(["geosite-google", "geoip-google"])
-    else:
-        home_sets.append("fixed-extra")
+    home_sets = ["shared-extra", "ai-global", "fixed-extra-ip", "fixed-extra"]
 
-    # A node selection in the main rules re-matches the packet against the chosen profile.
+    # These matches use the home rules first, then the VPS, before later rules can apply.
     def select_node(match):
         return [
             {"type": "logical", "mode": "and", "rules": [match, {"rule_set": home_sets}], **via_home},
@@ -136,17 +129,11 @@ def split_routes(profile):
         ]
 
     rules = [
+        {"inbound": "dns", "action": "hijack-dns"},
+        {"ip_is_private": True, "action": "reject"},
         {"action": "sniff", "sniffer": ["http", "tls"], "timeout": "500ms"},
         {"domain_suffix": ["local"], "action": "reject"},
-    ]
-    if profile == "lax":
-        rules.append({"rule_set": "geosite-youtube", **via_vps})
-    special_ip = {"ip_cidr": ["103.248.229.116/32"]}
-    if profile == "tokyo":
-        rules.extend(select_node(special_ip))
-    else:
-        rules.append({**special_ip, **via_vps})
-    rules.extend([
+        *select_node({"ip_cidr": ["103.248.229.116/32"]}),
         {"rule_set": ["direct-extra", "ai-cn"], **via_vps},
         *select_node({"rule_set": ["shared-extra", "fixed-extra", "ai-global"]}),
         {"rule_set": "speedtest-cn", **via_vps},
@@ -154,39 +141,29 @@ def split_routes(profile):
         {"domain_suffix": ["cn"], **via_vps},
         {"rule_set": ["geosite-cn", "geoip-cn"], **via_vps},
         {"rule_set": home_sets, **via_home},
-    ])
-    return rules, providers
+    ]
+    return {"rules": rules, "final": "vps", "rule_set": providers}
 
 
-def proxy_config(upstream, split=None):
+def proxy_config(upstream):
     outbound = {"type": upstream["type"], "tag": "exit", "server": upstream["ip"],
                 "server_port": upstream["port"], "username": upstream["username"],
                 "password": upstream["password"]}
     if outbound["type"] == "socks":
         outbound.update(version="5", network="tcp")
-    config = {
+    return {
         "log": {"level": "warn"},
         "dns": {"servers": [{
             "type": "https", "tag": "doh", "server": "1.1.1.1", "server_port": 443,
             "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}, "detour": "exit",
-        }], "final": "doh"},
+        }], "final": "doh", "reverse_mapping": True},
         "inbounds": [
             {"type": "redirect", "tag": "tcp", "listen": "10.87.0.1", "listen_port": 15080},
             {"type": "direct", "tag": "dns", "listen": "10.87.0.1", "listen_port": 1053},
         ],
-        "outbounds": [outbound],
-        "route": {"rules": [
-            {"inbound": "dns", "action": "hijack-dns"},
-            {"ip_is_private": True, "action": "reject"},
-        ], "final": "exit"},
+        "outbounds": [outbound, {"type": "direct", "tag": "vps"}],
+        "route": split_routes(),
     }
-    if split:
-        rules, providers = split_routes(split)
-        config["dns"]["reverse_mapping"] = True
-        config["outbounds"].append({"type": "direct", "tag": "vps"})
-        config["route"]["rules"].extend(rules)
-        config["route"].update(rule_set=providers, final="vps")
-    return config
 
 
 def firewall():
@@ -257,9 +234,6 @@ def main():
     if (os_release["ID"], os_release["VERSION_ID"]) not in {("debian", "12"), ("ubuntu", "24.04")}:
         sys.exit("Supported VPS releases are Debian 12 and Ubuntu 24.04.")
     request = json.load(sys.stdin)
-    split = request.get("split")
-    if split not in (None, "tokyo", "singapore", "lax"):
-        sys.exit("Invalid routing profile.")
     public_key = request["client_public"]
     if len(base64.b64decode(public_key, validate=True)) != 32:
         sys.exit("Invalid WireGuard public key.")
@@ -272,9 +246,7 @@ def main():
 
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "update", "-qq")
-    packages = ["wireguard-tools", "nftables", "ca-certificates"]
-    if split:
-        packages.append("python3-yaml")
+    packages = ["wireguard-tools", "nftables", "ca-certificates", "python3-yaml"]
     run("apt-get", "install", "-yq", "--no-install-recommends", *packages)
     STATE.mkdir(mode=0o755, exist_ok=True)
     binary = STATE / "sing-box"
@@ -289,7 +261,7 @@ def main():
             write(binary, tar.extractfile(f"{asset}/sing-box").read(), 0o755)
 
     with tempfile.NamedTemporaryFile(mode="w") as temp:
-        json.dump(proxy_config(upstream, split), temp)
+        json.dump(proxy_config(upstream), temp)
         temp.flush()
         run(str(binary), "check", "-c", temp.name)
         proxy_changed = write(STATE / "proxy.json", Path(temp.name).read_bytes())

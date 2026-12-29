@@ -42,7 +42,7 @@ def save(path, content):
     temp.replace(path)
 
 
-def deploy(split=None):
+def deploy(wireguard_port):
     if sys.platform != "linux" or os.getuid() == 0:
         sys.exit("Run as a regular Linux user with sudo access.")
     vps = str(ipaddress.IPv4Address(input("VPS IPv4: ").strip()))
@@ -50,7 +50,6 @@ def deploy(split=None):
     user = input("SSH user [root]: ").strip() or "root"
     if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]*", user):
         sys.exit("Invalid SSH username.")
-    wireguard_port = port("VPS WireGuard UDP port [51820]: ", 51820)
     protocol = input("Upstream proxy protocol, socks5 or http [socks5]: ").strip().lower() or "socks5"
     proxy_types = {"socks5": "socks", "http": "http"}
     if protocol not in proxy_types:
@@ -84,8 +83,7 @@ def deploy(split=None):
     result = run(
         "ssh", "-T", "-o", "StrictHostKeyChecking=ask", "-o", "ConnectTimeout=15", "-p", str(ssh_port),
         f"{user}@{vps}", command,
-        input=json.dumps({"client_public": public, "listen_port": wireguard_port,
-                          "upstream": upstream, "split": split}),
+        input=json.dumps({"client_public": public, "listen_port": wireguard_port, "upstream": upstream}),
         stdout=subprocess.PIPE,
     )
     server_public = json.loads(result.stdout)["server_public"]
@@ -160,15 +158,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     install = sub.add_parser("deploy")
-    install.add_argument("--split", choices=("tokyo", "singapore", "lax"), nargs="?", const="tokyo",
-                         help="Split traffic between the VPS and residential proxy (default profile: tokyo).")
+    install.add_argument("--wg-port", type=int, default=51820, help="WireGuard UDP port (default: 51820)")
     for action in ("up", "down", "status"):
         sub.add_parser(action)
     launch = sub.add_parser("run", help="Run an unprivileged command inside the isolated network")
     launch.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.action == "deploy":
-        deploy(args.split)
+        if not 1 <= args.wg_port <= 65535:
+            parser.error("--wg-port must be between 1 and 65535.")
+        deploy(args.wg_port)
     elif args.action == "up":
         up()
     elif args.action == "down":
