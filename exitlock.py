@@ -42,7 +42,7 @@ def save(path, content):
     temp.replace(path)
 
 
-def deploy():
+def deploy(split=None):
     if sys.platform != "linux" or os.getuid() == 0:
         sys.exit("Run as a regular Linux user with sudo access.")
     vps = str(ipaddress.IPv4Address(input("VPS IPv4: ").strip()))
@@ -84,7 +84,8 @@ def deploy():
     result = run(
         "ssh", "-T", "-o", "StrictHostKeyChecking=ask", "-o", "ConnectTimeout=15", "-p", str(ssh_port),
         f"{user}@{vps}", command,
-        input=json.dumps({"client_public": public, "listen_port": wireguard_port, "upstream": upstream}),
+        input=json.dumps({"client_public": public, "listen_port": wireguard_port,
+                          "upstream": upstream, "split": split}),
         stdout=subprocess.PIPE,
     )
     server_public = json.loads(result.stdout)["server_public"]
@@ -100,7 +101,7 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 """)
     up()
-    print("Deployment installed. Checking the public IP from inside ExitLock.", flush=True)
+    print("Checking the public IP used for api.ipify.org from inside ExitLock.", flush=True)
     run("sudo", "ip", "netns", "exec", NS, "curl", "-q", "--noproxy", "*", "--max-time", "15",
         "--retry", "2", "--retry-max-time", "30", "-fsS", "https://api.ipify.org")
     print()
@@ -158,13 +159,16 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("deploy", "up", "down", "status"):
+    install = sub.add_parser("deploy")
+    install.add_argument("--split", choices=("tokyo", "singapore", "lax"), nargs="?", const="tokyo",
+                         help="Split traffic between the VPS and residential proxy (default profile: tokyo).")
+    for action in ("up", "down", "status"):
         sub.add_parser(action)
     launch = sub.add_parser("run", help="Run an unprivileged command inside the isolated network")
     launch.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.action == "deploy":
-        deploy()
+        deploy(args.split)
     elif args.action == "up":
         up()
     elif args.action == "down":

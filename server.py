@@ -40,13 +40,131 @@ def write(path, content, mode=0o600):
     return True
 
 
-def proxy_config(upstream):
+def download_rules(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "clash.meta"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def classical_rules(url):
+    import yaml
+
+    fields = {"DOMAIN": "domain", "DOMAIN-SUFFIX": "domain_suffix", "DOMAIN-KEYWORD": "domain_keyword",
+              "DOMAIN-REGEX": "domain_regex", "IP-CIDR": "ip_cidr"}
+    matches = {}
+    for entry in yaml.safe_load(download_rules(url))["payload"]:
+        kind, value = entry.removesuffix(",no-resolve").split(",", 1)
+        if kind in {"PROCESS-NAME", "PROCESS-PATH-REGEX", "IP-CIDR6"}:
+            continue
+        if kind == "IP-ASN":
+            prefixes = download_rules(
+                f"https://raw.githubusercontent.com/ipverse/asn-ip/master/as/{int(value)}/ipv4-aggregated.txt"
+            )
+            networks = [str(ipaddress.IPv4Network(line)) for line in prefixes.decode().splitlines()
+                        if line and not line.startswith("#")]
+            if not networks:
+                sys.exit(f"No IPv4 prefixes for AS{value}.")
+            matches.setdefault("ip_cidr", []).extend(networks)
+        else:
+            matches.setdefault(fields[kind], []).append(value)
+    if not matches:
+        sys.exit(f"Empty rule set: {url}")
+    return matches
+
+
+def split_routes(profile):
+    # The VPS sees tunnel packets, so only IP and domain rules can be matched here.
+    direct = [
+        "alipay.com", "alipayobjects.com", "tenpay.com", "wechatpay.cn", "mch.weixin.qq.com",
+        "unionpay.com", "95516.com", "binance.com", "binance.info", "binance.vision",
+        "binance.us", "bnbstatic.com", "kimi.com", "moonshot.cn", "moonshot.ai", "qianwen.com",
+        "qwen.ai", "tongyi.aliyun.com", "dashscope.aliyuncs.com",
+    ]
+    shared = [
+        "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com", "claude.app",
+        "claudemcpcontent.com", "clau.de", "claudemcpclient.com", "claude.dev", "claude.site",
+        "claudeacademy.com", "claude.new", "ant.dev", "anthropic.team", "antspace.dev",
+        "chatbotclaude.com", "claudepages.dev", "claudestudio.com", "servd-anthropic-website.b-cdn.net",
+        "anthropic.auth0.com", "anthropic-com.ghost.io", "anthropic.com.cdn.cloudflare.net",
+    ]
+    extra = [
+        "intercom.io", "intercomcdn.com", "intercomassets.com", "intercom-messenger.com",
+        "siftscience.com", "us5.datadoghq.com", "browser-intake-us5-datadoghq.com", "us.sentry.io",
+        "fcmtoken.googleapis.com", "hcaptcha.com", "challenges.cloudflare.com", "withpersona.com",
+        "yoti.com", "statsigapi.net", "cdn.usefathom.com", "paypal.com", "paypalobjects.com",
+        "braintreegateway.com", "braintreepayments.com", "stripe.com", "stripe.network", "stripecdn.com",
+    ]
+    ai = "https://raw.githubusercontent.com/VPSDance/ai-proxy-rules/main/rules/clash"
+    speed = "https://kelee.one/Tool/Clash/Rule/Speedtest"
+    sets = {
+        "direct-extra": {"domain_suffix": direct},
+        "shared-extra": {"domain_suffix": shared, "domain": ["sydney.bing.com"]},
+        "fixed-extra": {"domain_suffix": extra, "domain": ["api.ipify.org"]},
+        "fixed-extra-ip": {"ip_cidr": ["160.79.104.0/21", "153.61.208.0/20", "153.61.224.0/22"]},
+        "ai-cn": classical_rules(f"{ai}/cn.yaml"),
+        "ai-global": classical_rules(f"{ai}/global.yaml"),
+        "speedtest-cn": classical_rules(f"{speed}China.yaml"),
+        "speedtest-intl": classical_rules(f"{speed}International.yaml"),
+    }
+    # Versioned paths keep partial downloads separate from the running configuration.
+    providers = []
+    for tag, match in sets.items():
+        providers.append({"type": "inline", "tag": tag, "rules": [match]})
+    geo = ["geosite-cn", "geoip-cn", "geosite-google"]
+    if profile == "lax":
+        geo.extend(["geosite-youtube", "geoip-google"])
+    for tag in geo:
+        path = tag.replace("-", "/")
+        data = download_rules(f"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/{path}.srs")
+        target = STATE / f"{tag}-{hashlib.sha256(data).hexdigest()[:16]}.srs"
+        write(target, data, 0o644)
+        providers.append({"type": "local", "tag": tag, "format": "binary", "path": str(target)})
+
+    via_vps = {"action": "route", "outbound": "vps"}
+    via_home = {"action": "route", "outbound": "exit"}
+    home_sets = ["shared-extra", "ai-global", "fixed-extra-ip"]
+    if profile == "lax":
+        home_sets.extend(["geosite-google", "geoip-google"])
+    else:
+        home_sets.append("fixed-extra")
+
+    # A node selection in the main rules re-matches the packet against the chosen profile.
+    def select_node(match):
+        return [
+            {"type": "logical", "mode": "and", "rules": [match, {"rule_set": home_sets}], **via_home},
+            {**match, **via_vps},
+        ]
+
+    rules = [
+        {"action": "sniff", "sniffer": ["http", "tls"], "timeout": "500ms"},
+        {"domain_suffix": ["local"], "action": "reject"},
+    ]
+    if profile == "lax":
+        rules.append({"rule_set": "geosite-youtube", **via_vps})
+    special_ip = {"ip_cidr": ["103.248.229.116/32"]}
+    if profile == "tokyo":
+        rules.extend(select_node(special_ip))
+    else:
+        rules.append({**special_ip, **via_vps})
+    rules.extend([
+        {"rule_set": ["direct-extra", "ai-cn"], **via_vps},
+        *select_node({"rule_set": ["shared-extra", "fixed-extra", "ai-global"]}),
+        {"rule_set": "speedtest-cn", **via_vps},
+        *select_node({"rule_set": ["speedtest-intl", "geosite-google"]}),
+        {"domain_suffix": ["cn"], **via_vps},
+        {"rule_set": ["geosite-cn", "geoip-cn"], **via_vps},
+        {"rule_set": home_sets, **via_home},
+    ])
+    return rules, providers
+
+
+def proxy_config(upstream, split=None):
     outbound = {"type": upstream["type"], "tag": "exit", "server": upstream["ip"],
                 "server_port": upstream["port"], "username": upstream["username"],
                 "password": upstream["password"]}
     if outbound["type"] == "socks":
         outbound.update(version="5", network="tcp")
-    return {
+    config = {
         "log": {"level": "warn"},
         "dns": {"servers": [{
             "type": "https", "tag": "doh", "server": "1.1.1.1", "server_port": 443,
@@ -62,6 +180,13 @@ def proxy_config(upstream):
             {"ip_is_private": True, "action": "reject"},
         ], "final": "exit"},
     }
+    if split:
+        rules, providers = split_routes(split)
+        config["dns"]["reverse_mapping"] = True
+        config["outbounds"].append({"type": "direct", "tag": "vps"})
+        config["route"]["rules"].extend(rules)
+        config["route"].update(rule_set=providers, final="vps")
+    return config
 
 
 def firewall():
@@ -132,6 +257,9 @@ def main():
     if (os_release["ID"], os_release["VERSION_ID"]) not in {("debian", "12"), ("ubuntu", "24.04")}:
         sys.exit("Supported VPS releases are Debian 12 and Ubuntu 24.04.")
     request = json.load(sys.stdin)
+    split = request.get("split")
+    if split not in (None, "tokyo", "singapore", "lax"):
+        sys.exit("Invalid routing profile.")
     public_key = request["client_public"]
     if len(base64.b64decode(public_key, validate=True)) != 32:
         sys.exit("Invalid WireGuard public key.")
@@ -144,7 +272,10 @@ def main():
 
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "update", "-qq")
-    run("apt-get", "install", "-yq", "--no-install-recommends", "wireguard-tools", "nftables", "ca-certificates")
+    packages = ["wireguard-tools", "nftables", "ca-certificates"]
+    if split:
+        packages.append("python3-yaml")
+    run("apt-get", "install", "-yq", "--no-install-recommends", *packages)
     STATE.mkdir(mode=0o755, exist_ok=True)
     binary = STATE / "sing-box"
     if not binary.exists():
@@ -158,7 +289,7 @@ def main():
             write(binary, tar.extractfile(f"{asset}/sing-box").read(), 0o755)
 
     with tempfile.NamedTemporaryFile(mode="w") as temp:
-        json.dump(proxy_config(upstream), temp)
+        json.dump(proxy_config(upstream, split), temp)
         temp.flush()
         run(str(binary), "check", "-c", temp.name)
         proxy_changed = write(STATE / "proxy.json", Path(temp.name).read_bytes())
